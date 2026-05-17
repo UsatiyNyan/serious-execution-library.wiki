@@ -217,28 +217,179 @@ But constantly thinking about them is not that useful when implementing algorith
     - choose an `armv7-a` compiler and see how the output differs
     - hint: hower over instructions such as `cmpxchg` or `ldrex/strex`
 
-## Tasks for the reader
+---
 
-- implement a simple spinlock with the following API:
+# P.S.
 
-```c
-typedef struct {
-// TODO:
-} Mutex;
+compiler explorer has this beautiful feature: LLVM IR
+https://godbolt.org/z/x7z9T7bhh
+```cpp
+#include <atomic>
+#include <thread>
 
-void lock(Mutex* m) {
-// TODO
+std::atomic<int> i;
+
+int load() {
+    return i.load(std::memory_order::acquire);
 }
 
-void unlock(Mutex* m) {
-// TODO
+void store(int i_v) {
+    i.store(i_v, std::memory_order::release);
+}
+
+int main() {
+    std::thread t{[]{ store(100); }};
+    return load();
 }
 ```
-> HINT: you would need to use a `read-modify-write` operation.
 
-Explain why does it guarantee mutual exclusion, try to implement it in acquire-release semantics.
+and the actual answer, they do compile to different llvm instructions:
+```llvm
+define dso_local noundef i32 @load()() local_unnamed_addr {
+entry:
+  %0 = load atomic i32, ptr @i acquire, align 4
+  ret i32 %0
+}
 
-Your first implementation would probably contain another common pitfall - [Thundering Herd](https://en.wikipedia.org/wiki/Thundering_herd_problem).
-Try to solve it at least for the `lock` function.
+define dso_local void @store(int)(i32 noundef %i_v) local_unnamed_addr {
+entry:
+  store atomic i32 %i_v, ptr @i release, align 4
+  ret void
+}
+```
 
-I will be providing solutions for this task in the next post.
+on x86-64 because of TSO they are just `mov`-s:
+```asm
+load():
+        mov     eax, dword ptr [rip + i]
+        ret
+
+store(int):
+        mov     dword ptr [rip + i], edi
+        ret
+```
+
+and on ARMv7 they are just`ldr` and `str` with `mcr     p15, #0, r1, c7, c10, #5` which is a `dmb` instruction that provides guarantee that writes above are going to happen before reads below (which I think is just sequential consistency):
+```asm
+load():
+        ldr     r0, .LCPI0_0
+        mov     r1, #0
+.LPC0_0:
+        add     r0, pc, r0
+        ldr     r0, [r0]
+        mcr     p15, #0, r1, c7, c10, #5
+        bx      lr
+.LCPI0_0:
+        .long   i-(.LPC0_0+8)
+
+store(int):
+        ldr     r1, .LCPI1_0
+        mov     r2, #0
+        mcr     p15, #0, r2, c7, c10, #5
+.LPC1_0:
+        add     r1, pc, r1
+        str     r0, [r1]
+        bx      lr
+.LCPI1_0:
+        .long   i-(.LPC1_0+8)
+```
+
+on ARMv8 it's a bit more understandable, `ldar` and `stlr` are literally load-acquire register and store-release register:
+```asm
+load():
+        adrp    x8, i
+        add     x8, x8, :lo12:i
+        ldar    w0, [x8]
+        ret
+
+store(int):
+        adrp    x8, i
+        add     x8, x8, :lo12:i
+        stlr    w0, [x8]
+        ret
+```
+
+sequential consistency case:
+for x86-64 this was enough:
+```cpp
+int load() {
+    return i.load(std::memory_order::seq_cst);
+}
+
+void store(int i_v) {
+    i.store(i_v, std::memory_order::seq_cst);
+}
+```
+
+it produces the following llvm ir:
+```llvm
+define dso_local noundef i32 @load()() local_unnamed_addr {
+entry:
+  %0 = load atomic i32, ptr @i seq_cst, align 4
+  ret i32 %0
+}
+
+define dso_local void @store(int)(i32 noundef %i_v) local_unnamed_addr {
+entry:
+  store atomic i32 %i_v, ptr @i seq_cst, align 4
+  ret void
+}
+```
+
+and assembly (`xchg` which performs lock across Cache Lines):
+```asm
+load():
+        mov     eax, dword ptr [rip + i]
+        ret
+
+store(int):
+        xchg    dword ptr [rip + i], edi
+        ret
+```
+
+for ARMv8 I had to modify the code, because previous case compiled to `ldar` and `stlr` again, because of optimization passes:
+```cpp
+int load() {
+    int res = i.load(std::memory_order::seq_cst);
+    std::atomic_thread_fence(std::memory_order::seq_cst);
+    return res;
+}
+
+void store(int i_v) {
+    std::atomic_thread_fence(std::memory_order::seq_cst);
+    i.store(i_v, std::memory_order::seq_cst);
+}
+```
+It's only valid for demonstration purposes, because in real world you wouldn't want to incur cost, where compiler decides that acquire-release is sufficient to provide sequential consistency.
+But if we had other atomics and more complex code we would see those  `dmb ish` instructions:
+```llvm
+define dso_local noundef i32 @load()() local_unnamed_addr {
+entry:
+  %0 = load atomic i32, ptr @i seq_cst, align 4
+  fence seq_cst
+  ret i32 %0
+}
+
+define dso_local void @store(int)(i32 noundef %i_v) local_unnamed_addr {
+entry:
+  fence seq_cst
+  store atomic i32 %i_v, ptr @i seq_cst, align 4
+  ret void
+}
+```
+
+```asm
+load():
+        adrp    x8, i
+        add     x8, x8, :lo12:i
+        ldar    w0, [x8]
+        dmb     ish
+        ret
+
+store(int):
+        adrp    x8, i
+        add     x8, x8, :lo12:i
+        dmb     ish
+        stlr    w0, [x8]
+        ret
+```
