@@ -4,7 +4,7 @@ Writeups on resources and design decisions of this library.
 
 ## Concurrency and Asynchrony
 
-- Atomics
+- [Atomics](https://github.com/UsatiyNyan/serious-execution-library/wiki/Atomics)
 - Threads
 - Schedulers
 - Futures
