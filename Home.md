@@ -1,6 +1,6 @@
 # serious-execution-library
 
-Writeups on resources and design decisions of this library.
+Write-ups on design decisions of this library.
 
 ## Concurrency and Asynchrony
 
